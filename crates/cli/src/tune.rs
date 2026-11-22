@@ -2,9 +2,13 @@
 //! soonest for one number, with its polynomials, on this machine.
 //!
 //! Each parameter set sieves short slices of special-q on all threads at
-//! a few points around the table's first special-q. From each slice come
-//! the time and the relations per unit of special-q, and a model adds
-//! them up from a starting special-q until there are enough relations.
+//! a few points around the table's first special-q, a part of each slice
+//! at a time in turn with the others, so that the machine speeding up or
+//! slowing down is shared. From each slice come the time and the relations
+//! per special-q, and a model adds them up from a starting special-q until
+//! there are enough relations, at `1/ln q` special-q per unit of `q`: the
+//! special-q in a slice of 10,000 vary by up to 6% from that between
+//! polynomials, while what each special-q yields repeats to about 1%.
 //! A relation is found again under each of its algebraic primes in the
 //! range sieved, so it counts `1/m` for its `m` such primes, and the range
 //! itself depends on the count, so the two are solved together. The
@@ -50,14 +54,31 @@ const STARTS: usize = 24;
 /// Steps of the integration over special-q, as a fraction of `q`.
 const STEP: f64 = 0.005;
 
-/// One slice of special-q, `[q, q + width)`: how long it took and, for
-/// each relation found, its distinct algebraic primes from the first
-/// point up, ascending.
+/// The parts each slice is sieved in, in turn with the other candidates'.
+const PARTS: usize = 4;
+
+/// One slice of special-q, `[q, q + width)`: its number of special-q, how
+/// long they took and, for each relation found, its distinct algebraic
+/// primes from the first point up, ascending.
 struct Slice {
     q: u64,
     width: u64,
+    ideals: usize,
     seconds: f64,
     primes: Vec<Vec<u64>>,
+}
+
+impl Slice {
+    /// `x` for the slice's special-q, scaled to the `1/ln q` special-q
+    /// a unit of `q` has on average.
+    fn per_unit(&self, x: f64) -> f64 {
+        x / self.ideals.max(1) as f64 / ((self.q + self.width / 2) as f64).ln()
+    }
+
+    /// Seconds per unit of special-q.
+    fn time(&self) -> f64 {
+        self.per_unit(self.seconds)
+    }
 }
 
 /// What the model predicts for one parameter set.
@@ -68,6 +89,9 @@ struct Prediction {
     end: u64,
     /// Relations a second over the slices, for the record.
     rate: f64,
+    /// Relations per special-q over the slices, which repeats between runs
+    /// where the times may not.
+    yield_: f64,
 }
 
 /// Searches parameters for `gnfs`'s number and polynomials, starting from
@@ -93,7 +117,7 @@ pub fn tune(gnfs: &Gnfs<16>, n: &Wide, threads: usize) {
         .map(|&q| {
             let trial = least_width(q, threads);
             let s = slice(gnfs, q, trial, threads, points[0]);
-            sized(q, s.seconds / trial as f64, threads)
+            sized(q, s.time(), threads)
         })
         .collect();
     let mut best = row;
@@ -102,7 +126,7 @@ pub fn tune(gnfs: &Gnfs<16>, n: &Wide, threads: usize) {
         let mut candidates = vec![best];
         candidates.extend(neighbors(&best).filter(|p| !tried.contains(p)));
         let built: Vec<Gnfs<16>> = candidates.iter().map(build).collect();
-        let slices = measure(&built, &points, &widths, threads);
+        let slices = measure(&built.iter().collect::<Vec<_>>(), &points, &widths, threads);
         let predictions: Vec<Option<Prediction>> = candidates
             .iter()
             .zip(&slices)
@@ -150,7 +174,7 @@ pub fn tune(gnfs: &Gnfs<16>, n: &Wide, threads: usize) {
             let (s, e) = (prediction.start as f64 / 2.0, prediction.end as f64);
             let old = &slices[next];
             let ln: Vec<f64> = old.iter().map(|x| (x.q as f64).ln()).collect();
-            let time: Vec<f64> = old.iter().map(|x| x.seconds / x.width as f64).collect();
+            let time: Vec<f64> = old.iter().map(Slice::time).collect();
             points = (0..POINTS.len())
                 .map(|k| {
                     let q = s * (e / s).powf(k as f64 / (POINTS.len() - 1) as f64);
@@ -169,13 +193,15 @@ pub fn tune(gnfs: &Gnfs<16>, n: &Wide, threads: usize) {
     let built = [build(&row), build(&best)];
     let mut seconds = [0.0; 2];
     let mut chosen = None;
-    for order in [[0, 1], [1, 0]] {
-        let mut slices: [Vec<Slice>; 2] = [Vec::new(), Vec::new()];
-        for (&q, &width) in points.iter().zip(&widths) {
-            for i in order {
-                slices[i].push(slice(&built[i], q, width, threads, points[0]));
-            }
-        }
+    for reversed in [false, true] {
+        let slices = if reversed {
+            let [a, b] = &built;
+            let mut s = measure(&[b, a], &points, &widths, threads);
+            s.reverse();
+            s
+        } else {
+            measure(&[&built[0], &built[1]], &points, &widths, threads)
+        };
         for i in 0..2 {
             let prediction = predict(&slices[i], needed(&pair[i]));
             seconds[i] += prediction.map_or(f64::INFINITY, |x| x.seconds);
@@ -211,13 +237,38 @@ pub fn tune(gnfs: &Gnfs<16>, n: &Wide, threads: usize) {
     );
 }
 
-/// Each of `built` sieves a slice at each point, slice by slice, each in
-/// turn, so that the machine warming up doesn't favor whichever ran first.
-fn measure(built: &[Gnfs<16>], points: &[u64], widths: &[u64], threads: usize) -> Vec<Vec<Slice>> {
+/// Each of `built` sieves a slice at each point, a [`PARTS`]th of it at a
+/// time, each in turn, so that the machine warming up or slowing down
+/// doesn't favor whichever ran first.
+fn measure(built: &[&Gnfs<16>], points: &[u64], widths: &[u64], threads: usize) -> Vec<Vec<Slice>> {
     let mut slices: Vec<Vec<Slice>> = built.iter().map(|_| Vec::new()).collect();
     for (&q, &width) in points.iter().zip(widths) {
-        for (g, out) in built.iter().zip(&mut slices) {
-            out.push(slice(g, q, width, threads, points[0]));
+        let qs: Vec<Vec<(u64, u64)>> = built
+            .iter()
+            .map(|g| g.special_qs_between(q, q + width))
+            .collect();
+        // Parts too small would leave threads idle at their ends.
+        let parts = (qs[0].len() / (8 * threads)).clamp(1, PARTS);
+        let mut acc: Vec<Slice> = qs
+            .iter()
+            .map(|qs| Slice {
+                q,
+                width,
+                ideals: qs.len(),
+                seconds: 0.0,
+                primes: Vec::new(),
+            })
+            .collect();
+        for k in 0..parts {
+            for ((g, qs), s) in built.iter().zip(&qs).zip(&mut acc) {
+                let part = &qs[qs.len() * k / parts..qs.len() * (k + 1) / parts];
+                let (seconds, primes) = sieve(g, part, threads, points[0]);
+                s.seconds += seconds;
+                s.primes.extend(primes);
+            }
+        }
+        for (s, out) in acc.into_iter().zip(&mut slices) {
+            out.push(s);
         }
     }
     slices
@@ -284,10 +335,23 @@ fn valid(p: &Params) -> bool {
         && p.algebraic_slack <= 16
 }
 
-/// Sieves the special-q in `[q, q + width)` on `threads` threads, timing
-/// only the sieving, not setting up the sieves.
+/// Sieves the special-q in `[q, q + width)` on `threads` threads.
 fn slice(gnfs: &Gnfs<16>, q: u64, width: u64, threads: usize, floor: u64) -> Slice {
     let qs = gnfs.special_qs_between(q, q + width);
+    let (seconds, primes) = sieve(gnfs, &qs, threads, floor);
+    Slice {
+        q,
+        width,
+        ideals: qs.len(),
+        seconds,
+        primes,
+    }
+}
+
+/// Sieves `qs` on `threads` threads, timing only the sieving, not setting
+/// up the sieves: the time and each relation's distinct algebraic primes
+/// from `floor` up, ascending.
+fn sieve(gnfs: &Gnfs<16>, qs: &[(u64, u64)], threads: usize, floor: u64) -> (f64, Vec<Vec<u64>>) {
     let next = AtomicUsize::new(0);
     let barrier = Barrier::new(threads + 1);
     let found: Mutex<Vec<Relation>> = Mutex::new(Vec::new());
@@ -295,7 +359,7 @@ fn slice(gnfs: &Gnfs<16>, q: u64, width: u64, threads: usize, floor: u64) -> Sli
     let gpu = gpu.as_ref();
     let seconds = thread::scope(|scope| {
         for _ in 0..threads {
-            let (qs, next, barrier, found) = (&qs, &next, &barrier, &found);
+            let (next, barrier, found) = (&next, &barrier, &found);
             scope.spawn(move || {
                 let mut sieve = crate::sieve_with(gnfs, gpu);
                 let mut mine = Vec::new();
@@ -324,12 +388,7 @@ fn slice(gnfs: &Gnfs<16>, q: u64, width: u64, threads: usize, floor: u64) -> Sli
             p
         })
         .collect();
-    Slice {
-        q,
-        width,
-        seconds,
-        primes,
-    }
+    (seconds, primes)
 }
 
 /// The relations a matrix needs with `p`'s large-prime bounds.
@@ -352,10 +411,11 @@ fn pi(x: f64) -> f64 {
 /// within 64 times the last point.
 fn predict(slices: &[Slice], needed: f64) -> Option<Prediction> {
     let (first, last) = (slices[0].q as f64, slices[slices.len() - 1].q as f64);
-    let rate = slices.iter().map(|s| s.primes.len() as f64).sum::<f64>()
-        / slices.iter().map(|s| s.seconds).sum::<f64>();
+    let found = slices.iter().map(|s| s.primes.len() as f64).sum::<f64>();
+    let rate = found / slices.iter().map(|s| s.seconds).sum::<f64>();
+    let yield_ = found / slices.iter().map(|s| s.ideals as f64).sum::<f64>();
     let ln: Vec<f64> = slices.iter().map(|s| (s.q as f64).ln()).collect();
-    let time: Vec<f64> = slices.iter().map(|s| s.seconds / s.width as f64).collect();
+    let time: Vec<f64> = slices.iter().map(Slice::time).collect();
     (0..STARTS)
         .filter_map(|k| {
             let start = first * (last / first).powf(k as f64 / (STARTS - 1) as f64);
@@ -371,6 +431,7 @@ fn predict(slices: &[Slice], needed: f64) -> Option<Prediction> {
                 start: start as u64,
                 end: end as u64,
                 rate,
+                yield_,
             })
         })
         .min_by(|a, b| a.seconds.total_cmp(&b.seconds))
@@ -380,7 +441,8 @@ fn predict(slices: &[Slice], needed: f64) -> Option<Prediction> {
 /// from `start` to `end`: each counts `1/m` for its `m` algebraic primes
 /// in that range, as it's found under each.
 fn density(s: &Slice, start: f64, end: f64) -> f64 {
-    s.primes
+    let distinct = s
+        .primes
         .iter()
         .map(|p| {
             let m = p
@@ -389,8 +451,8 @@ fn density(s: &Slice, start: f64, end: f64) -> f64 {
                 .count();
             1.0 / m.max(1) as f64
         })
-        .sum::<f64>()
-        / s.width as f64
+        .sum::<f64>();
+    s.per_unit(distinct)
 }
 
 /// Adds up relations and time over special-q from `start` until there are
@@ -441,11 +503,12 @@ fn describe(p: &Params) -> String {
 fn show(prediction: &Option<Prediction>) -> String {
     match prediction {
         Some(x) => format!(
-            "{} sieving, special-q {} to {}, {:.0} relations a second",
+            "{} sieving, special-q {} to {}, {:.0} relations a second, {:.1} a special-q",
             duration(x.seconds),
             round_q(x.start),
             round_q(x.end),
-            x.rate
+            x.rate,
+            x.yield_
         ),
         None => "doesn't get there".to_string(),
     }
@@ -488,12 +551,16 @@ mod tests {
         let s = Slice {
             q: 1_000_000,
             width: 100,
+            ideals: 10,
             seconds: 1.0,
             primes: vec![vec![1_000_003, 1_500_007]; 200],
         };
-        assert_eq!(density(&s, 1e6, 2e6), 1.0);
-        assert_eq!(density(&s, 1.2e6, 2e6), 2.0);
-        assert_eq!(density(&s, 1e6, 1.2e6), 2.0);
+        // Per special-q, at 1/ln q special-q per unit of q.
+        let unit = 1.0 / 1_000_050f64.ln();
+        assert!((density(&s, 1e6, 2e6) / (10.0 * unit) - 1.0).abs() < 1e-12);
+        assert!((density(&s, 1.2e6, 2e6) / (20.0 * unit) - 1.0).abs() < 1e-12);
+        assert!((density(&s, 1e6, 1.2e6) / (20.0 * unit) - 1.0).abs() < 1e-12);
+        assert!((s.time() / (0.1 * unit) - 1.0).abs() < 1e-12);
     }
 
     #[test]
