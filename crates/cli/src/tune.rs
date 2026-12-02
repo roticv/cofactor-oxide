@@ -406,7 +406,8 @@ fn needed(p: &Params) -> f64 {
     let all = pi(exp2(p.rational_lpb)) + pi(exp2(p.algebraic_lpb));
     let fb = pi(f64::from(p.rational_bound)) + pi(f64::from(p.algebraic_bound));
     let primes = |mfb: u32, lpb: u32| f64::from(mfb) / f64::from(lpb);
-    let t = ((primes(p.rational_mfb, p.rational_lpb) + primes(p.algebraic_mfb, p.algebraic_lpb)) / 2.0
+    let t = ((primes(p.rational_mfb, p.rational_lpb) + primes(p.algebraic_mfb, p.algebraic_lpb))
+        / 2.0
         - 1.0)
         .clamp(0.0, 1.0);
     let [(a1, k1), (a2, k2)] = NEEDED;
@@ -551,7 +552,11 @@ mod tests {
         let mut p = Params::for_bits(330);
         for (fb, relations) in [(3e6, 2.41e6), (6e6, 3.07e6), (12e6, 3.75e6)] {
             (p.rational_bound, p.algebraic_bound) = (fb as u32, fb as u32);
-            assert!((needed(&p) / relations - 1.0).abs() < 0.1, "{fb}: {}", needed(&p));
+            assert!(
+                (needed(&p) / relations - 1.0).abs() < 0.1,
+                "{fb}: {}",
+                needed(&p)
+            );
         }
         let p = Params::for_bits(364);
         assert!((needed(&p) / 9.29e6 - 1.0).abs() < 0.1, "{}", needed(&p));
