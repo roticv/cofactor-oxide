@@ -29,7 +29,7 @@ use cofox_core::qs::{Checkpoint, QsJob, Start};
 use cofox_core::{Config, Factor, Progress, QS_MAX_BITS, QsMode, Uint, factor_str_with};
 use rows::{Collection, RowFile};
 
-const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs]
+const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs | --no-gnfs]
              [--poly FILE] [--save-relations FILE] [--load-relations FILE]...
              [--special-q START:END] [--tune] [--no-gpu] <n>...
 
@@ -40,10 +40,12 @@ const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs
   --threads N   split ECM's curves and the sieving across N threads
                 (default: one per core)
   --no-qs       leave composites that ECM can't split, instead of running
-                the quadratic sieve on those of up to 120 digits
-  --gnfs        use the number field sieve instead of the quadratic sieve,
-                on composites of 40 digits or more (about as fast as the
-                quadratic sieve at 100 digits, and faster beyond)
+                the quadratic sieve or the number field sieve (GNFS) on them
+  --gnfs        use GNFS on every composite of 40 digits or more; without
+                it or --no-gnfs, GNFS takes those of 91 digits or more,
+                past which it is the faster, and the quadratic sieve the rest
+  --no-gnfs     use the quadratic sieve on every composite of up to 120
+                digits, and leave larger ones
   --save-relations FILE
                 with --gnfs, append the relations found to FILE, in the
                 format msieve, GGNFS and CADO-NFS use, and write the
@@ -72,7 +74,7 @@ const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs
                 by timing slices of special-q for each, and print them as a
                 row of the parameter table; the large-prime and cofactor
                 bounds stay the table's; with --poly, for that pair
-  --no-gpu      with --gnfs, sieve on the CPU alone; on macOS, the GPU
+  --no-gpu      for GNFS, sieve on the CPU alone; on macOS, the GPU
                 otherwise walks the factor base's larger primes for the
                 sieve, from about 80 digits, which finds the same relations
                 1.2 to 1.5 times as fast";
@@ -83,6 +85,11 @@ type Wide = Uint<16>;
 /// The smallest composite `--gnfs` takes; the quadratic sieve takes the
 /// rest.
 const GNFS_MIN_BITS: u32 = 130;
+
+/// The smallest composite GNFS takes without `--gnfs` or `--no-gnfs`: on
+/// an M4, with ten threads, the quadratic sieve took 109 s and GNFS 116 s
+/// at 90 digits, and 328 s against 241 s at 95.
+const GNFS_AUTO_BITS: u32 = 300;
 
 /// How often block Lanczos saves its state, with `--save-relations`.
 const LANCZOS_SAVE: Duration = Duration::from_secs(600);
@@ -125,7 +132,7 @@ fn sieve_with(gnfs: &Gnfs<16>, gpu: Option<&Arc<gpu::Gpu>>) -> Sieve {
 fn main() -> ExitCode {
     let mut ecm_digits = 25;
     let mut qs = true;
-    let mut gnfs = false;
+    let mut gnfs = None;
     let mut threads = thread::available_parallelism().map_or(1, |n| n.get());
     let mut files = Files::default();
     let mut q_range = None;
@@ -155,7 +162,8 @@ fn main() -> ExitCode {
             },
             "--no-qs" => qs = false,
             "--no-gpu" => NO_GPU.store(true, Ordering::Relaxed),
-            "--gnfs" => gnfs = true,
+            "--gnfs" => gnfs = Some(true),
+            "--no-gnfs" => gnfs = Some(false),
             "--tune" => tune = true,
             "--save-relations" | "--load-relations" | "--poly" => {
                 let Some(path) = args.next().map(PathBuf::from) else {
@@ -207,7 +215,7 @@ fn main() -> ExitCode {
 
     let show_status = std::io::stderr().is_terminal();
     if tune {
-        if !gnfs || q_range.is_some() || numbers.len() != 1 {
+        if gnfs != Some(true) || q_range.is_some() || numbers.len() != 1 {
             eprintln!("cofox: --tune searches parameters for one number with --gnfs");
             return ExitCode::FAILURE;
         }
@@ -225,7 +233,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if let Some(range) = q_range {
-        if !gnfs || files.save.is_none() || numbers.len() != 1 {
+        if gnfs != Some(true) || files.save.is_none() || numbers.len() != 1 {
             eprintln!(
                 "cofox: --special-q sieves for one number with --gnfs, and needs \
                  --save-relations to keep what it finds"
@@ -286,14 +294,15 @@ struct Run {
     ecm_digits: u32,
     threads: usize,
     qs: bool,
-    gnfs: bool,
+    /// `--gnfs` or `--no-gnfs`, or `None` to choose by size.
+    gnfs: Option<bool>,
     files: Files,
     show_status: bool,
 }
 
 impl Run {
     /// Factors `n`: the pipeline up to ECM on all threads, then the
-    /// quadratic sieve on all threads for each composite left, and the same
+    /// quadratic sieve or GNFS on all threads for each composite left, and the same
     /// again for the pieces it splits into.
     fn factor(&self, n: &str) -> Result<Vec<Factor<String>>, ParseUintError> {
         let mode = if self.qs { QsMode::Defer } else { QsMode::Off };
@@ -303,7 +312,11 @@ impl Run {
             let bits = f.value.parse::<Wide>()?.bits();
             let found = if f.is_prime || !self.qs {
                 None
-            } else if self.gnfs && bits >= GNFS_MIN_BITS {
+            } else if bits
+                >= self
+                    .gnfs
+                    .map_or(GNFS_AUTO_BITS, |g| if g { GNFS_MIN_BITS } else { u32::MAX })
+            {
                 gnfs_parallel(&f.value, self.threads, &self.files, self.show_status)?
             } else if bits > QS_MAX_BITS {
                 None
