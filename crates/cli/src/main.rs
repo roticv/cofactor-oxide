@@ -42,7 +42,7 @@ const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs
   --no-qs       leave composites that ECM can't split, instead of running
                 the quadratic sieve or the number field sieve (GNFS) on them
   --gnfs        use GNFS on every composite of 40 digits or more; without
-                it or --no-gnfs, GNFS takes those of 91 digits or more,
+                it or --no-gnfs, GNFS takes those of 89 digits or more,
                 past which it is the faster, and the quadratic sieve the rest
   --no-gnfs     use the quadratic sieve on every composite of up to 120
                 digits, and leave larger ones
@@ -75,9 +75,9 @@ const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs
                 row of the parameter table; the large-prime and cofactor
                 bounds stay the table's; with --poly, for that pair
   --no-gpu      for GNFS, sieve on the CPU alone; on macOS, the GPU
-                otherwise walks the factor base's larger primes for the
+                otherwise walks the factor base's primes from I up for the
                 sieve, from about 80 digits, which finds the same relations
-                1.2 to 1.5 times as fast";
+                1.7 to 2.4 times as fast";
 
 /// The widest numbers the command line takes.
 type Wide = Uint<16>;
@@ -87,9 +87,9 @@ type Wide = Uint<16>;
 const GNFS_MIN_BITS: u32 = 130;
 
 /// The smallest composite GNFS takes without `--gnfs` or `--no-gnfs`: on
-/// an M4, with ten threads, the quadratic sieve took 109 s and GNFS 116 s
-/// at 90 digits, and 328 s against 241 s at 95.
-const GNFS_AUTO_BITS: u32 = 300;
+/// an M4, with ten threads and the GPU, the quadratic sieve took 42 s and
+/// GNFS 56 s at 85 digits, and 109 s against 98 s at 90.
+const GNFS_AUTO_BITS: u32 = 294;
 
 /// How often block Lanczos saves its state, with `--save-relations`.
 const LANCZOS_SAVE: Duration = Duration::from_secs(600);

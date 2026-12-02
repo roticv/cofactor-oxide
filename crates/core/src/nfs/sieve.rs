@@ -96,7 +96,7 @@ pub struct Relation {
 /// The most ideals in a [`BucketPlan`] group.
 pub const GROUP: usize = 256;
 
-/// One side's primes from a slab up, whose hits go in buckets, laid out
+/// One side's primes from `I` up, whose hits go in buckets, laid out
 /// for a [`BucketFill`] to walk elsewhere, such as on a GPU.
 ///
 /// For a special-q with reduced basis `u`, `v`, an ideal `(p, r)` has
@@ -134,7 +134,7 @@ impl BucketPlan {
     }
 }
 
-/// Fills the siever's buckets for primes from a slab up, as
+/// Fills the siever's buckets for primes from `I` up, as
 /// [`BucketPlan`] describes, in place of the siever itself, while the
 /// siever goes on with the special-q before.
 pub trait BucketFill: Send {
@@ -170,7 +170,7 @@ pub fn bucket_plans(fb: &FactorBase, params: &Params) -> [BucketPlan; 2] {
     let log_i = params.log_i;
     let bits = slab_bits(log_i);
     [&fb.rational, &fb.algebraic].map(|primes| {
-        let from = bucketed_from(primes, bits);
+        let from = bucketed_from(primes, log_i);
         let slices = fixed_slices(primes, from);
         let mut tag = Vec::with_capacity(primes.len() - from);
         let mut groups = Vec::new();
@@ -197,9 +197,14 @@ pub fn bucket_plans(fb: &FactorBase, params: &Params) -> [BucketPlan; 2] {
     })
 }
 
-/// Where the primes of a slab of `2^slab_bits` and up start in `primes`.
-fn bucketed_from(primes: &[Prime], slab_bits: u32) -> usize {
-    primes.partition_point(|q| q.p < 1 << slab_bits)
+/// Where the primes from `I = 2^log_i` up start in `primes`: those a
+/// [`BucketFill`] fills the buckets for. The siever itself walks those
+/// below a slab slab by slab, which costs about four times as much a hit
+/// as taking them from a bucket, as each hits a slab only a few times; on
+/// an M4's GPU, filling them too made sieving 1.4 to 1.5 times as fast at
+/// 95 to 120 digits, for twice the buckets' memory.
+fn bucketed_from(primes: &[Prime], log_i: u32) -> usize {
+    primes.partition_point(|q| q.p < 1 << log_i)
 }
 
 /// The primes from `from`, in runs of fewer than `2^HINT_BITS` with one
@@ -383,9 +388,10 @@ struct Side {
     block: Vec<u8>,
     /// `(offset, p)` of the walked primes' hits in the current slab.
     hits: Vec<(u32, u32)>,
-    /// For each slab, the hits of the primes from a slab's size up, walked
-    /// once over the whole region: `offset | k << SLAB_BITS`, for the `k`th
-    /// prime of its slice.
+    /// For each slab, the hits of the primes from a slab's size up, or
+    /// from `I` up if a [`BucketFill`] fills them, walked once over the
+    /// whole region: `offset | k << SLAB_BITS`, for the `k`th prime of its
+    /// slice.
     buckets: Vec<Vec<u32>>,
     /// The bucketed primes in runs of fewer than `2^HINT_BITS` with one
     /// `log`: the index of each run's first prime and the `log`.
@@ -440,8 +446,7 @@ impl Side {
     /// Takes the buckets from a [`BucketFill`] from now on, for a region
     /// `2^log_i` wide and `2^log_j` high.
     fn flatten(&mut self, log_i: u32, log_j: u32) {
-        let bits = self.block.len().trailing_zeros();
-        let from = bucketed_from(&self.primes, bits);
+        let from = bucketed_from(&self.primes, log_i);
         if from == self.primes.len() {
             self.flat = None;
             return;
@@ -455,6 +460,7 @@ impl Side {
             .sum();
         let words = FILL_ALIGN / 4;
         let len = (hits as usize).div_ceil(words) * words;
+        let bits = self.block.len().trailing_zeros();
         let slabs = (1usize << (log_i + log_j) >> bits).max(1);
         let slices = fixed_slices(&self.primes, from);
         let slot = || Slot::new(len, slabs, slices.len());
@@ -481,7 +487,7 @@ impl Side {
         self.small.clear();
         self.walks.clear();
         self.rows.clear();
-        // The primes from a slab up are the filler's, if it filled them.
+        // The primes from `I` up are the filler's, if it filled them.
         // Those with α = 0 only hit row 0, which has no candidates.
         let mut last = self.primes.len();
         if let Some(flat) = &mut self.flat {
@@ -529,7 +535,9 @@ impl Side {
             for (l, q) in group.iter().enumerate() {
                 let (p, beta) = (u64::from(q.p), betas[l]);
                 if x[l] == 0 {
-                    if beta != 0 {
+                    // From `J` up, only row 0 is a multiple of `p`, and it
+                    // has no candidates, as for the filler's primes.
+                    if beta != 0 && p < 1 << log_j {
                         self.rows.push(Small::new(q.p, 0, 0, q.log));
                     }
                     continue;

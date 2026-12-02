@@ -165,12 +165,13 @@ splits it.
 
 `--ecm 30` (or 35, 40) searches for larger factors, at about four times the
 cost per level, `--threads N` sets the number of threads, and `--no-qs` skips
-the sieves. Composites of 91 digits or more go to the number field sieve,
-which is faster from there (241 s against 328 s for the quadratic sieve at
-95 digits on an M4); `--gnfs` uses it from 40 digits, and `--no-gnfs`
+the sieves. Composites of 89 digits or more go to the number field sieve,
+which is faster from there (98 s against 109 s for the quadratic sieve at
+90 digits on an M4); `--gnfs` uses it from 40 digits, and `--no-gnfs`
 keeps to the quadratic sieve, up to 120 digits. On macOS, from about 80 digits, the
-GPU walks GNFS's larger factor-base primes into the sieve's buckets, which
-finds the same relations 1.2 to 1.5 times as fast; `--no-gpu` leaves it
+GPU walks GNFS's factor-base primes from `I` up into the sieve's buckets,
+which finds the same relations 1.7 to 2.4 times as fast (80 digits to
+RSA-120); `--no-gpu` leaves it
 all to the CPU, as it is without a GPU, on other systems and in the
 browser. A factor in parentheses is composite,
 but the algorithms that ran couldn't split it. While ECM or the sieve runs,

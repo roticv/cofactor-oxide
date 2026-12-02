@@ -178,10 +178,13 @@ Sampling the CPU siever at RSA-150 had it at 40% of the time, the
 sieving of small primes and applying the buckets at 38%, the resieve at
 12%, norms and thresholds at 5%, and cofactorization at only 3.6%, so
 cofactorization on the GPU, which had looked like the place to start,
-would save under 4%. What's left is the slab sieve and the resieve,
-whose scattered byte adds into a cache-sized block suit a GPU less; and
-the bucket fill overlapped with the CPU's sieving, rather than each
-thread waiting for its own, if the GPU's share grows.
+would save under 4%. The fill now overlaps the CPU's sieving, and takes
+the primes from `I` up, as the CPU's walks of those below a slab were
+most of the old 38%. Timing the parts at 95 digits after that, the
+small primes' line sieve is 34% of the CPU's time, applying the buckets
+27%, the resieve 18%, the thresholds 15%; at RSA-120 trial division is
+24% too. The line sieve is the next candidate, but its scattered byte
+adds into a cache-sized block suit a GPU less.
 
 ### Wider types
 
