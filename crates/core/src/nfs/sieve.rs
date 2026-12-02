@@ -135,26 +135,28 @@ impl BucketPlan {
 }
 
 /// Fills the siever's buckets for primes from a slab up, as
-/// [`BucketPlan`] describes, in place of the siever itself.
+/// [`BucketPlan`] describes, in place of the siever itself, while the
+/// siever goes on with the special-q before.
 pub trait BucketFill: Send {
-    /// Fills the buckets of side `side`, 0 rational and 1 algebraic, as
-    /// [`bucket_plans`] numbers them, for the special-q basis `u`, `v`:
-    /// slab `k`'s hits in `data[starts[k]..starts[k + 1]]`, slice `s`'s
-    /// first among them, those of slice `s + 1` after, from `marks[s ·
-    /// slabs + k]` within the slab's, for `starts` of `slabs + 1` and
-    /// `marks` of `slices · slabs`. The hits of one slice may be in any
-    /// order. `data` starts on a 16 KiB boundary and its length is a
-    /// multiple of 16 KiB. Returns false, and the siever fills them
-    /// itself, if they don't fit in `data` or the fill failed.
-    fn fill(
-        &mut self,
-        side: usize,
-        u: (i64, i64),
-        v: (i64, i64),
-        data: &mut [u32],
-        starts: &mut [u32],
-        marks: &mut [u32],
-    ) -> bool;
+    /// Starts filling the buckets of each side with `data`, 0 rational
+    /// and 1 algebraic, as [`bucket_plans`] numbers them, for the
+    /// special-q basis `u`, `v`: slab `k`'s hits in `data[starts[k]..
+    /// starts[k + 1]]`, as [`finish`](Self::finish) gives `starts`. The
+    /// fill may go on writing to `data` after this returns, and the
+    /// siever leaves `data` alone until `finish`, which it calls before
+    /// beginning again. Each `data` starts on a 16 KiB boundary, its
+    /// length is a multiple of 16 KiB, and it is one of a few the siever
+    /// keeps for as long as it has this filler. Returns false if the fill
+    /// didn't start; the siever then fills the buckets itself.
+    fn begin(&mut self, u: (i64, i64), v: (i64, i64), data: [Option<&mut [u32]>; 2]) -> bool;
+
+    /// Waits for the fill begun last and gives each side's `starts`, of
+    /// `slabs + 1`, and `marks`, of `slices · slabs`: slice `s`'s hits
+    /// first in slab `k`'s, those of slice `s + 1` after, from `marks[s ·
+    /// slabs + k]` within the slab's, the hits of one slice in any order.
+    /// Returns for each side whether it is filled; the siever fills those
+    /// that aren't itself, as when they didn't fit in `data`.
+    fn finish(&mut self, out: [Option<(&mut [u32], &mut [u32])>; 2]) -> [bool; 2];
 }
 
 /// `log₂` of the positions sieved at a time, for a region `2^log_i` wide.
@@ -220,20 +222,44 @@ const FILL_ALIGN: usize = 16384;
 /// A side's buckets as a [`BucketFill`] fills them: one array, each
 /// slab's hits in a run of it.
 struct Flat {
-    /// The side's number, for the filler.
-    side: usize,
     /// Where the bucketed primes start.
     from: usize,
     /// Their slices, the same for every special-q.
     slices: Vec<(u32, u8)>,
+    /// Two sets of buckets: one sieved while the filler fills the other.
+    slots: [Slot; 2],
+    /// The set the current special-q's buckets are in, if they are.
+    used: Option<usize>,
+}
+
+/// A set of buckets a [`BucketFill`] fills.
+struct Slot {
     /// The hits, from `off`, `len` of them aligned to [`FILL_ALIGN`].
     data: Vec<u32>,
     off: usize,
     len: usize,
     /// Where each slab's hits start in `data[off..]`, and the end.
     starts: Vec<u32>,
-    /// Whether the current special-q's buckets are these.
-    used: bool,
+    marks: Vec<u32>,
+}
+
+impl Slot {
+    fn new(len: usize, slabs: usize, slices: usize) -> Self {
+        let words = FILL_ALIGN / 4;
+        let data = vec![0u32; len + words];
+        let off = data.as_ptr().align_offset(FILL_ALIGN);
+        Self {
+            data,
+            off,
+            len,
+            starts: vec![0; slabs + 1],
+            marks: vec![0; slices * slabs],
+        }
+    }
+
+    fn data(&mut self) -> &mut [u32] {
+        &mut self.data[self.off..self.off + self.len]
+    }
 }
 
 /// A special-q's buckets: a list for each slab as the siever fills them,
@@ -246,9 +272,9 @@ enum Buckets<'a> {
 
 impl<'a> Buckets<'a> {
     fn of(lists: &'a [Vec<u32>], flat: &'a Option<Flat>) -> Self {
-        match flat {
-            Some(f) if f.used => Buckets::Flat(&f.data[f.off..f.off + f.len], &f.starts),
-            _ => Buckets::Lists(lists),
+        match flat.as_ref().and_then(|f| Some(&f.slots[f.used?])) {
+            Some(s) => Buckets::Flat(&s.data[s.off..s.off + s.len], &s.starts),
+            None => Buckets::Lists(lists),
         }
     }
 
@@ -411,9 +437,9 @@ impl Side {
         }
     }
 
-    /// Takes the buckets from a [`BucketFill`] from now on, as side
-    /// `side`, for a region `2^log_i` wide and `2^log_j` high.
-    fn flatten(&mut self, side: usize, log_i: u32, log_j: u32) {
+    /// Takes the buckets from a [`BucketFill`] from now on, for a region
+    /// `2^log_i` wide and `2^log_j` high.
+    fn flatten(&mut self, log_i: u32, log_j: u32) {
         let bits = self.block.len().trailing_zeros();
         let from = bucketed_from(&self.primes, bits);
         if from == self.primes.len() {
@@ -429,31 +455,21 @@ impl Side {
             .sum();
         let words = FILL_ALIGN / 4;
         let len = (hits as usize).div_ceil(words) * words;
-        let data = vec![0u32; len + words];
-        let off = data.as_ptr().align_offset(FILL_ALIGN);
+        let slabs = (1usize << (log_i + log_j) >> bits).max(1);
+        let slices = fixed_slices(&self.primes, from);
+        let slot = || Slot::new(len, slabs, slices.len());
         self.flat = Some(Flat {
-            side,
             from,
-            slices: fixed_slices(&self.primes, from),
-            data,
-            off,
-            len,
-            starts: Vec::new(),
-            used: false,
+            slots: [slot(), slot()],
+            slices,
+            used: None,
         });
     }
 
     /// Finds each prime's lattice in the `(i, j)` plane for the special-q
     /// basis `u`, `v`, in a region `2^log_i` wide and `2^log_j` high, and
-    /// fills the buckets, or has `fill` fill them.
-    fn start(
-        &mut self,
-        u: (i64, i64),
-        v: (i64, i64),
-        log_i: u32,
-        log_j: u32,
-        fill: Option<&mut (dyn BucketFill + 'static)>,
-    ) {
+    /// fills the buckets, unless a [`BucketFill`] filled them in `slot`.
+    fn start(&mut self, u: (i64, i64), v: (i64, i64), log_i: u32, log_j: u32, slot: Option<usize>) {
         let width = 1u64 << log_i;
         let slab_bits = self.block.len().trailing_zeros();
         let end = 1u64 << (log_i + log_j);
@@ -465,22 +481,15 @@ impl Side {
         self.small.clear();
         self.walks.clear();
         self.rows.clear();
-        // The primes from a slab up are `fill`'s, unless it fails. Those
-        // with α = 0 only hit row 0, which has no candidates.
+        // The primes from a slab up are the filler's, if it filled them.
+        // Those with α = 0 only hit row 0, which has no candidates.
         let mut last = self.primes.len();
         if let Some(flat) = &mut self.flat {
-            flat.used = false;
-            if let Some(fill) = fill {
-                self.marks.resize(flat.slices.len() * slabs, 0);
-                flat.starts.resize(slabs + 1, 0);
-                let data = &mut flat.data[flat.off..flat.off + flat.len];
-                if fill.fill(flat.side, u, v, data, &mut flat.starts, &mut self.marks) {
-                    flat.used = true;
-                    last = flat.from;
-                    self.slices.extend_from_slice(&flat.slices);
-                } else {
-                    self.marks.clear();
-                }
+            flat.used = slot;
+            if let Some(k) = slot {
+                last = flat.from;
+                self.slices.extend_from_slice(&flat.slices);
+                self.marks.extend_from_slice(&flat.slots[k].marks);
             }
         }
         let first = self.primes.partition_point(|q| q.p < SMALL_PRIMES);
@@ -798,6 +807,19 @@ pub struct Sieve {
     algebraic_slack: f64,
     /// What fills the buckets, if not the sieve.
     filler: Option<alloc::boxed::Box<dyn BucketFill>>,
+    /// The special-q whose buckets the filler is filling, in the sides'
+    /// slots `slot`, if it is.
+    pending: Option<(u64, u64)>,
+    slot: usize,
+}
+
+impl Drop for Sieve {
+    fn drop(&mut self) {
+        // The filler may still be writing to the buckets.
+        if self.pending.take().is_some() {
+            self.finish();
+        }
+    }
 }
 
 const TOO_WIDE: &str = "polynomial coefficients too large";
@@ -837,6 +859,8 @@ impl Sieve {
             marked: vec![0; slab / 64],
             algebraic_slack: f64::from(params.algebraic_slack),
             filler: None,
+            pending: None,
+            slot: 0,
         }
     }
 
@@ -844,9 +868,12 @@ impl Sieve {
     /// of this sieve's factor base and parameters describe. The relations
     /// are the same.
     pub fn set_filler(&mut self, filler: alloc::boxed::Box<dyn BucketFill>) {
+        if self.pending.take().is_some() {
+            self.finish();
+        }
         let (log_i, log_j) = (self.log_i, self.log_j);
-        self.rational.flatten(0, log_i, log_j);
-        self.algebraic.flatten(1, log_i, log_j);
+        self.rational.flatten(log_i, log_j);
+        self.algebraic.flatten(log_i, log_j);
         self.filler = Some(filler);
     }
 
@@ -904,18 +931,75 @@ impl Sieve {
         )
     }
 
+    /// Has the filler start filling the buckets for the special-q `(q,
+    /// r)` in the sides' slots `self.slot`.
+    fn begin(&mut self, q: u64, r: u64) -> bool {
+        let Some(filler) = self.filler.as_deref_mut() else {
+            return false;
+        };
+        let (u, v) = reduce(q, r, self.poly.skew);
+        let k = self.slot;
+        let data = [&mut self.rational.flat, &mut self.algebraic.flat]
+            .map(|flat| flat.as_mut().map(|f| f.slots[k].data()));
+        filler.begin(u, v, data)
+    }
+
+    /// Waits for the fill begun last, and returns which sides it filled.
+    fn finish(&mut self) -> [bool; 2] {
+        let Some(filler) = self.filler.as_deref_mut() else {
+            return [false; 2];
+        };
+        let k = self.slot;
+        let out = [&mut self.rational.flat, &mut self.algebraic.flat].map(|flat| {
+            flat.as_mut().map(|f| {
+                let slot = &mut f.slots[k];
+                (slot.starts.as_mut_slice(), slot.marks.as_mut_slice())
+            })
+        });
+        filler.finish(out)
+    }
+
     /// The relations from the special-q `(q, r)`, for `q` from 2^8 up and
     /// below [`CHARACTER_PRIMES`]. A `q` within the factor base is skipped by the sieve,
     /// whose lattice it divides, and divided out directly.
     pub fn special_q(&mut self, q: u64, r: u64) -> Vec<Relation> {
+        self.special_q_then(q, r, None)
+    }
+
+    /// [`special_q`](Self::special_q), and if the buckets are filled by a
+    /// [`BucketFill`], has it start on those of `next`, the special-q to
+    /// come, while this one is sieved. The relations are the same.
+    pub fn special_q_then(&mut self, q: u64, r: u64, next: Option<(u64, u64)>) -> Vec<Relation> {
         let (log_i, log_j) = (self.log_i, self.log_j);
         let width = 1usize << log_i;
         let half = (width / 2) as i64;
         let (u, v) = reduce(q, r, self.poly.skew);
-        self.rational
-            .start(u, v, log_i, log_j, self.filler.as_deref_mut());
-        self.algebraic
-            .start(u, v, log_i, log_j, self.filler.as_deref_mut());
+        let mut slots = [None; 2];
+        if self.filler.is_some() {
+            let filled = match self.pending.take() {
+                Some(p) if p == (q, r) => self.finish(),
+                pending => {
+                    if pending.is_some() {
+                        self.finish();
+                    }
+                    if self.begin(q, r) {
+                        self.finish()
+                    } else {
+                        [false; 2]
+                    }
+                }
+            };
+            let k = self.slot;
+            slots = filled.map(|f| f.then_some(k));
+            self.slot = 1 - k;
+            if let Some((q, r)) = next
+                && self.begin(q, r)
+            {
+                self.pending = Some((q, r));
+            }
+        }
+        self.rational.start(u, v, log_i, log_j, slots[0]);
+        self.algebraic.start(u, v, log_i, log_j, slots[1]);
         let r_slack = self.rational.slack();
         let a_slack = self.algebraic.slack() + log2(q as f64) + self.algebraic_slack;
         let segment = SEGMENT.min(width);

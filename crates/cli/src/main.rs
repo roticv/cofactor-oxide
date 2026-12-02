@@ -902,21 +902,22 @@ fn gnfs_sieve(
                 (send.clone(), &next_block, &last_q, &done, &block);
             scope.spawn(move || {
                 let mut sieve = sieve_with(gnfs, gpu);
-                while !done.load(Ordering::Relaxed) {
-                    let Some(qs) = block(next_block.fetch_add(1, Ordering::Relaxed)) else {
+                // The special-q to sieve, a block at a time, looking one
+                // ahead so the GPU can fill its buckets meanwhile.
+                let mut qs =
+                    std::iter::from_fn(|| block(next_block.fetch_add(1, Ordering::Relaxed)))
+                        .flatten()
+                        .filter(|q| !done_qs.contains(q))
+                        .peekable();
+                while let Some((q, r)) = qs.next() {
+                    if done.load(Ordering::Relaxed) {
                         return;
-                    };
-                    for (q, r) in qs {
-                        if done_qs.contains(&(q, r)) {
-                            continue;
-                        }
-                        if done.load(Ordering::Relaxed)
-                            || send.send((q, r, sieve.special_q(q, r))).is_err()
-                        {
-                            return;
-                        }
-                        last_q.fetch_max(q, Ordering::Relaxed);
                     }
+                    let found = sieve.special_q_then(q, r, qs.peek().copied());
+                    if send.send((q, r, found)).is_err() {
+                        return;
+                    }
+                    last_q.fetch_max(q, Ordering::Relaxed);
                 }
             });
         }

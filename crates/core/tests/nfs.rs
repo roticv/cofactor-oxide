@@ -937,6 +937,9 @@ fn pow_mod(mut b: u64, mut e: u64, p: u64) -> u64 {
     x
 }
 
+/// A side's `starts` and `marks`.
+type Filled = (Vec<u32>, Vec<u32>);
+
 /// Fills buckets as [`BucketPlan`] describes them, from that description
 /// alone: optionally each slice's hits in reverse, or failing every time.
 struct PlanFill {
@@ -944,28 +947,52 @@ struct PlanFill {
     reverse: bool,
     fail: bool,
     fills: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Each side's `starts` and `marks` from the fill begun last, or
+    /// `None` if it didn't fit.
+    begun: Option<[Option<Filled>; 2]>,
 }
 
 impl BucketFill for PlanFill {
-    fn fill(
-        &mut self,
-        side: usize,
-        u: (i64, i64),
-        v: (i64, i64),
-        data: &mut [u32],
-        starts: &mut [u32],
-        marks: &mut [u32],
-    ) -> bool {
-        assert_eq!(data.as_ptr() as usize % 16384, 0);
-        assert_eq!(data.len() % 4096, 0);
+    fn begin(&mut self, u: (i64, i64), v: (i64, i64), data: [Option<&mut [u32]>; 2]) -> bool {
+        assert!(self.begun.is_none());
         if self.fail {
             return false;
         }
-        self.fills
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut begun = [None, None];
+        for (side, data) in data.into_iter().enumerate() {
+            if let Some(data) = data {
+                assert_eq!(data.as_ptr() as usize % 16384, 0);
+                assert_eq!(data.len() % 4096, 0);
+                self.fills
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                begun[side] = self.fill(side, u, v, data);
+            }
+        }
+        self.begun = Some(begun);
+        true
+    }
+
+    fn finish(&mut self, out: [Option<(&mut [u32], &mut [u32])>; 2]) -> [bool; 2] {
+        let begun = self.begun.take().expect("a fill begun");
+        let mut filled = [false; 2];
+        for (side, (out, got)) in out.into_iter().zip(begun).enumerate() {
+            if let (Some((starts, marks)), Some((s, m))) = (out, got) {
+                starts.copy_from_slice(&s);
+                marks.copy_from_slice(&m);
+                filled[side] = true;
+            }
+        }
+        filled
+    }
+}
+
+impl PlanFill {
+    /// Side `side`'s hits in `data`, and its `starts` and `marks`.
+    fn fill(&self, side: usize, u: (i64, i64), v: (i64, i64), data: &mut [u32]) -> Option<Filled> {
         let plan = &self.plans[side];
         let (slabs, slices) = (plan.slabs(), plan.slices as usize);
-        assert_eq!((starts.len(), marks.len()), (slabs + 1, slices * slabs));
+        let mut starts = vec![0; slabs + 1];
+        let mut marks = vec![0; slices * slabs];
         let w = 1u64 << plan.log_i;
         let end = 1u64 << (plan.log_i + plan.log_j);
         let mask = (1u64 << plan.slab_bits) - 1;
@@ -1038,19 +1065,21 @@ impl BucketFill for PlanFill {
                     hits.reverse();
                 }
                 if n + hits.len() > data.len() {
-                    return false;
+                    return None;
                 }
                 data[n..n + hits.len()].copy_from_slice(&hits);
                 n += hits.len();
             }
         }
         starts[slabs] = n as u32;
-        true
+        Some((starts, marks))
     }
 }
 
 /// Buckets filled by a [`BucketFill`], in any order within a slice, give
-/// the sieve's own relations, and so does one that fails.
+/// the sieve's own relations, and so does one that fails, whether each
+/// special-q's buckets are filled while the one before is sieved, or the
+/// wrong ones are.
 #[test]
 fn bucket_fill_matches_sieve() {
     let n = u("336824692466468372742240828730960315277872725533762205050251");
@@ -1070,7 +1099,20 @@ fn bucket_fill_matches_sieve() {
     let mut sieve = Sieve::new(&poly, &fb, &params);
     let want: Vec<Vec<Relation>> = qs.iter().map(|&(q, r)| sieve.special_q(q, r)).collect();
     assert!(want.iter().map(Vec::len).sum::<usize>() > 0);
-    for (reverse, fail) in [(false, false), (true, false), (false, true)] {
+    // The special-q said to come next: none, the next, or the last.
+    let next = |k: usize, ahead: usize| match ahead {
+        0 => None,
+        1 => qs.get(k + 1).copied(),
+        _ => qs.last().copied(),
+    };
+    for (reverse, fail, ahead) in [
+        (false, false, 0),
+        (true, false, 0),
+        (false, true, 0),
+        (true, false, 1),
+        (false, true, 1),
+        (false, false, 2),
+    ] {
         let plans = bucket_plans(&fb, &params);
         assert_eq!(plans[0].slabs(), 4);
         assert!(plans.iter().all(|p| p.p.len() > 10_000));
@@ -1081,11 +1123,27 @@ fn bucket_fill_matches_sieve() {
             reverse,
             fail,
             fills: std::sync::Arc::clone(&fills),
+            begun: None,
         };
         sieve.set_filler(Box::new(filler));
-        let got: Vec<Vec<Relation>> = qs.iter().map(|&(q, r)| sieve.special_q(q, r)).collect();
-        assert_eq!(got, want, "reverse {reverse} fail {fail}");
+        let got: Vec<Vec<Relation>> = qs
+            .iter()
+            .enumerate()
+            .map(|(k, &(q, r))| sieve.special_q_then(q, r, next(k, ahead)))
+            .collect();
+        assert_eq!(got, want, "reverse {reverse} fail {fail} ahead {ahead}");
         let filled = fills.load(std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(filled, if fail { 0 } else { 2 * qs.len() });
+        // Looking ahead to the last special-q fills it again each time but
+        // the last, besides each in turn.
+        let each = match (fail, ahead) {
+            (true, _) => 0,
+            (false, 2) => 2 * qs.len() - 1,
+            _ => qs.len(),
+        };
+        assert_eq!(
+            filled,
+            2 * each,
+            "reverse {reverse} fail {fail} ahead {ahead}"
+        );
     }
 }

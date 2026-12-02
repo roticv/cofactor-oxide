@@ -183,17 +183,26 @@ impl Gpu {
         let most = |f: fn(&Geo) -> usize| geos.clone().map(|g| f(&g)).max().unwrap_or(0);
         let device = &self.device;
         let buffer = |words: usize| Buffer::new(device, words * 4).expect("GPU memory");
+        let side = |s: &Option<Side>| {
+            s.as_ref().map(|s| {
+                let slabs = s.geo.slabs as usize;
+                (buffer(slabs + 1), buffer(s.geo.slices as usize * slabs))
+            })
+        };
         Box::new(Filler {
             gpu: Arc::clone(self),
             steps: buffer(most(|g| g.n as usize) * 4),
             counts: buffer(most(|g| g.groups as usize * g.slabs as usize)),
             totals: buffer(most(|g| g.slabs as usize)),
-            starts: buffer(most(|g| g.slabs as usize + 1)),
-            marks: buffer(most(|g| g.slices as usize * g.slabs as usize)),
-            data: [None, None],
+            out: [side(&self.sides[0]), side(&self.sides[1])],
+            data: Vec::new(),
+            running: None,
         })
     }
 }
+
+/// A fill's commands, as the GPU runs them.
+type Commands = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
 
 /// One thread's buffers for filling its sieve's buckets.
 struct Filler {
@@ -201,74 +210,62 @@ struct Filler {
     steps: Buffer,
     counts: Buffer,
     totals: Buffer,
-    starts: Buffer,
-    marks: Buffer,
-    /// Each side's `data`, where it is, as a buffer over it.
-    data: [Option<(usize, usize, Buffer)>; 2],
+    /// Each side's `starts` and `marks`.
+    out: [Option<(Buffer, Buffer)>; 2],
+    /// The sieve's `data`, where each is, as buffers over them.
+    data: Vec<(usize, usize, Buffer)>,
+    /// The fill begun last, and the length of each side's `data` it was
+    /// given.
+    running: Option<(Commands, [Option<usize>; 2])>,
 }
+
+// SAFETY: the command buffer is only waited on and read by the thread
+// that owns the filler.
+unsafe impl Send for Filler {}
 
 impl Filler {
     /// A buffer over `data`, which a sieve keeps for as long as it has
     /// this filler.
-    fn data(&mut self, side: usize, data: &mut [u32]) -> Option<&Buffer> {
+    fn data(&mut self, data: &mut [u32]) -> Option<Buffer> {
         let at = (data.as_mut_ptr() as usize, data.len());
-        if self.data[side].as_ref().is_none_or(|d| (d.0, d.1) != at) {
-            let pointer = NonNull::new(data.as_mut_ptr().cast::<c_void>())?;
-            // SAFETY: `data` is page-aligned and a whole number of pages,
-            // as `BucketFill` promises, and outlives the buffer's use.
-            let buffer = unsafe {
-                self.gpu
-                    .device
-                    .newBufferWithBytesNoCopy_length_options_deallocator(
-                        pointer,
-                        size_of_val(data),
-                        MTLResourceOptions::StorageModeShared,
-                        None,
-                    )
-            }?;
-            self.data[side] = Some((at.0, at.1, Buffer(buffer)));
+        if let Some(d) = self.data.iter().find(|d| (d.0, d.1) == at) {
+            return Some(Buffer(d.2.0.clone()));
         }
-        self.data[side].as_ref().map(|d| &d.2)
+        let pointer = NonNull::new(data.as_mut_ptr().cast::<c_void>())?;
+        // SAFETY: `data` is page-aligned and a whole number of pages, as
+        // `BucketFill` promises, and outlives the buffer's use.
+        let buffer = unsafe {
+            self.gpu
+                .device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pointer,
+                    size_of_val(data),
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }?;
+        self.data.push((at.0, at.1, Buffer(buffer.clone())));
+        Some(Buffer(buffer))
     }
-}
 
-impl BucketFill for Filler {
-    fn fill(
-        &mut self,
+    /// Encodes the kernels that fill side `side`'s buckets into `out`.
+    fn encode(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         side: usize,
-        u: (i64, i64),
-        v: (i64, i64),
-        data: &mut [u32],
-        starts: &mut [u32],
-        marks: &mut [u32],
+        basis: &Basis,
+        out: &Buffer,
+        cap: usize,
     ) -> bool {
-        let gpu = Arc::clone(&self.gpu);
-        let Some(plan) = &gpu.sides[side] else {
+        let gpu = &self.gpu;
+        let (Some(plan), Some((starts, marks))) = (&gpu.sides[side], &self.out[side]) else {
             return false;
         };
         let geo = Geo {
-            cap: data.len().min(u32::MAX as usize) as u32,
+            cap: cap.min(u32::MAX as usize) as u32,
             ..plan.geo
         };
         let slabs = geo.slabs as usize;
-        if starts.len() != slabs + 1 || marks.len() != geo.slices as usize * slabs {
-            return false;
-        }
-        let Some(out) = self.data(side, data).map(|b| Buffer(b.0.clone())) else {
-            return false;
-        };
-        let basis = Basis {
-            ua: u.0,
-            ub: u.1,
-            va: v.0,
-            vb: v.1,
-        };
-        let Some(commands) = gpu.queue.commandBuffer() else {
-            return false;
-        };
-        let Some(encoder) = commands.computeCommandEncoder() else {
-            return false;
-        };
         let size = |n: usize| MTLSize {
             width: n,
             height: 1,
@@ -276,7 +273,9 @@ impl BucketFill for Filler {
         };
         let k = &gpu.kernels;
         // SAFETY: each kernel's buffers and bytes are as `gpu.metal`
-        // declares them, and large enough for `geo`.
+        // declares them, and large enough for `geo`. The kernels of one
+        // encoder run in order, so the sides may share the buffers
+        // between.
         unsafe {
             let bytes = |value: *const c_void, len: usize, index: usize| {
                 encoder.setBytes_length_atIndex(
@@ -294,7 +293,7 @@ impl BucketFill for Filler {
             // Transform.
             encoder.setComputePipelineState(&k[0]);
             buffers(&[&plan.p, &plan.r, &self.steps]);
-            bytes((&raw const basis).cast(), size_of::<Basis>(), 3);
+            bytes((&raw const *basis).cast(), size_of::<Basis>(), 3);
             geo_at(4);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 size((geo.n as usize).div_ceil(THREADS)),
@@ -315,12 +314,12 @@ impl BucketFill for Filler {
             encoder.dispatchThreadgroups_threadsPerThreadgroup(size(slabs), size(THREADS));
             // Starts.
             encoder.setComputePipelineState(&k[3]);
-            buffers(&[&self.totals, &self.starts]);
+            buffers(&[&self.totals, starts]);
             geo_at(2);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(size(1), size(1));
             // Marks.
             encoder.setComputePipelineState(&k[4]);
-            buffers(&[&self.counts, &plan.first, &self.marks]);
+            buffers(&[&self.counts, &plan.first, marks]);
             geo_at(3);
             encoder.dispatchThreadgroups_threadsPerThreadgroup(
                 size((geo.slices as usize * slabs).div_ceil(THREADS)),
@@ -332,9 +331,9 @@ impl BucketFill for Filler {
                 &self.steps,
                 &plan.groups,
                 &self.counts,
-                &self.starts,
+                starts,
                 &plan.tag,
-                &out,
+                out,
             ]);
             geo_at(6);
             encoder.setThreadgroupMemoryLength_atIndex(slabs * 4, 0);
@@ -342,14 +341,70 @@ impl BucketFill for Filler {
             encoder
                 .dispatchThreadgroups_threadsPerThreadgroup(size(geo.groups as usize), size(GROUP));
         }
+        true
+    }
+}
+
+impl BucketFill for Filler {
+    fn begin(&mut self, u: (i64, i64), v: (i64, i64), data: [Option<&mut [u32]>; 2]) -> bool {
+        assert!(
+            self.running.is_none(),
+            "a fill begun before the last finished"
+        );
+        let basis = Basis {
+            ua: u.0,
+            ub: u.1,
+            va: v.0,
+            vb: v.1,
+        };
+        let Some(commands) = self.gpu.queue.commandBuffer() else {
+            return false;
+        };
+        let Some(encoder) = commands.computeCommandEncoder() else {
+            return false;
+        };
+        let mut caps = [None; 2];
+        for (side, data) in data.into_iter().enumerate() {
+            let Some(data) = data else { continue };
+            let cap = data.len();
+            if let Some(out) = self.data(data)
+                && self.encode(&encoder, side, &basis, &out, cap)
+            {
+                caps[side] = Some(cap);
+            }
+        }
         encoder.endEncoding();
-        commands.commit();
-        commands.waitUntilCompleted();
-        if commands.status() != MTLCommandBufferStatus::Completed {
+        if caps == [None; 2] {
             return false;
         }
-        starts.copy_from_slice(self.starts.words(slabs + 1));
-        marks.copy_from_slice(self.marks.words(marks.len()));
-        starts[slabs] as usize <= data.len()
+        commands.commit();
+        self.running = Some((commands, caps));
+        true
+    }
+
+    fn finish(&mut self, out: [Option<(&mut [u32], &mut [u32])>; 2]) -> [bool; 2] {
+        let Some((commands, caps)) = self.running.take() else {
+            return [false; 2];
+        };
+        commands.waitUntilCompleted();
+        if commands.status() != MTLCommandBufferStatus::Completed {
+            return [false; 2];
+        }
+        let mut filled = [false; 2];
+        for (side, out) in out.into_iter().enumerate() {
+            let (Some((starts, marks)), Some(cap), Some((gpu_starts, gpu_marks))) =
+                (out, caps[side], &self.out[side])
+            else {
+                continue;
+            };
+            let slabs = starts.len() - 1;
+            if gpu_starts.0.length() < starts.len() * 4 || gpu_marks.0.length() < marks.len() * 4 {
+                continue;
+            }
+            starts.copy_from_slice(gpu_starts.words(slabs + 1));
+            marks.copy_from_slice(gpu_marks.words(marks.len()));
+            filled[side] = starts[slabs] as usize <= cap;
+        }
+        filled
     }
 }
