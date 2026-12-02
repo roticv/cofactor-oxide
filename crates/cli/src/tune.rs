@@ -38,11 +38,20 @@ const SLICE_SECONDS: f64 = 10.0;
 /// The points sampled, as multiples of the table's first special-q.
 const POINTS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
-/// The relations a matrix needs, as a fraction of the large-prime ideals
-/// on both sides: 0.55 to 0.67 in real runs at 110 to 140 digits, with two
-/// large primes a side. The candidates share their large-prime bounds,
-/// so an error here moves the range they are compared over, not the bounds.
-const NEEDED: f64 = 0.6;
+/// The relations a matrix needs, as a fraction `a·(F/T)^k` of the ideals
+/// below the large-prime bounds, `T`, for `F` of them in the factor bases:
+/// `(a, k)` with one large prime a side and with two. A larger factor base
+/// puts more ideals in each relation, so more relations are needed. With
+/// one, at 81 digits (25-bit large primes) factor bases from 2.5 to 18.7
+/// million needed 1.38 to 2.38 million relations, and at 100 digits (26
+/// bits) 3, 6 and 12 million needed 2.41, 3.07 and 3.75 million, within 9%
+/// of `0.667·(F/T)^0.27`; the 12 million found relations 10% faster than 6
+/// million but took 12% longer to find enough. With two, RSA-110's and
+/// RSA-130's relations, kept as if found with factor bases 0.7 times as
+/// large, needed about 3% fewer, and the runs themselves 0.61 and 0.55 of
+/// `T`. The candidates share their large-prime bounds, so an error in `a`
+/// moves the range they are compared over, not the bounds.
+const NEEDED: [(f64, f64); 2] = [(0.667, 0.27), (0.776, 0.08)];
 
 /// A neighbor replaces the incumbent only if it's predicted to be this
 /// much faster.
@@ -391,9 +400,18 @@ fn sieve(gnfs: &Gnfs<16>, qs: &[(u64, u64)], threads: usize, floor: u64) -> (f64
     (seconds, primes)
 }
 
-/// The relations a matrix needs with `p`'s large-prime bounds.
+/// The relations a matrix needs with `p`'s bounds, by [`NEEDED`], between
+/// one large prime a side and two as the cofactor bounds are.
 fn needed(p: &Params) -> f64 {
-    NEEDED * (pi(exp2(p.rational_lpb)) + pi(exp2(p.algebraic_lpb)))
+    let all = pi(exp2(p.rational_lpb)) + pi(exp2(p.algebraic_lpb));
+    let fb = pi(f64::from(p.rational_bound)) + pi(f64::from(p.algebraic_bound));
+    let primes = |mfb: u32, lpb: u32| f64::from(mfb) / f64::from(lpb);
+    let t = ((primes(p.rational_mfb, p.rational_lpb) + primes(p.algebraic_mfb, p.algebraic_lpb)) / 2.0
+        - 1.0)
+        .clamp(0.0, 1.0);
+    let [(a1, k1), (a2, k2)] = NEEDED;
+    let (a, k) = (a1 + (a2 - a1) * t, k1 + (k2 - k1) * t);
+    a * (fb / all).powf(k) * all
 }
 
 fn exp2(bits: u32) -> f64 {
@@ -525,6 +543,19 @@ fn duration(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn needs_what_runs_needed() {
+        // Real runs: 100 digits with factor bases of 3, 6 and 12 million,
+        // and RSA-110's row.
+        let mut p = Params::for_bits(330);
+        for (fb, relations) in [(3e6, 2.41e6), (6e6, 3.07e6), (12e6, 3.75e6)] {
+            (p.rational_bound, p.algebraic_bound) = (fb as u32, fb as u32);
+            assert!((needed(&p) / relations - 1.0).abs() < 0.1, "{fb}: {}", needed(&p));
+        }
+        let p = Params::for_bits(364);
+        assert!((needed(&p) / 9.29e6 - 1.0).abs() < 0.1, "{}", needed(&p));
+    }
 
     #[test]
     fn counts_primes() {
