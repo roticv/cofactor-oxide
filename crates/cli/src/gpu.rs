@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cofox_core::nfs::{BucketFill, BucketPlan, GROUP};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSProcessInfo, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
@@ -199,6 +199,11 @@ impl Gpu {
             running: None,
         })
     }
+}
+
+/// The bytes of RAM, which the GPU shares.
+pub fn memory() -> u64 {
+    NSProcessInfo::processInfo().physicalMemory()
 }
 
 /// A fill's commands, as the GPU runs them.

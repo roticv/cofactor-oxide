@@ -42,7 +42,9 @@ pub use disk::{DiskRelations, Rows};
 pub use format::{parse_poly, parse_relation, poly_text, relation_line};
 pub use params::{CHARACTERS, Params};
 pub use poly::{Poly, alpha, degree};
-pub use sieve::{BucketFill, BucketPlan, GROUP, Relation, Sieve, bucket_plans, special_qs};
+pub use sieve::{
+    BucketFill, BucketPlan, FillLayout, GROUP, Relation, Sieve, bucket_plans, special_qs,
+};
 
 use crate::arith::Uint;
 use crate::parallel::{Parallel, Serial, split};
@@ -132,10 +134,16 @@ impl<const LIMBS: usize> Gnfs<LIMBS> {
         Sieve::new(&self.poly, &self.fb, &self.params)
     }
 
-    /// The sides' buckets for a [`BucketFill`] to fill, as
-    /// [`Sieve::set_filler`] takes it.
-    pub fn bucket_plans(&self) -> [BucketPlan; 2] {
-        bucket_plans(&self.fb, &self.params)
+    /// The sides' buckets for a [`BucketFill`] to fill, laid out as
+    /// `layout` says, as [`Sieve::set_filler`] takes it.
+    pub fn bucket_plans(&self, layout: FillLayout) -> [BucketPlan; 2] {
+        bucket_plans(&self.fb, &self.params, layout)
+    }
+
+    /// The layouts of the buckets a [`BucketFill`] fills, fastest first,
+    /// each with the bytes of buckets a sieve keeps with it.
+    pub fn fill_layouts(&self) -> [(FillLayout, usize); 4] {
+        FillLayout::choices(&self.params).map(|l| (l, l.bytes(&self.fb, &self.params)))
     }
 
     /// The special-q of block `k`: the ideals `(q, r)` with `q` in the

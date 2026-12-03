@@ -159,18 +159,84 @@ pub trait BucketFill: Send {
     fn finish(&mut self, out: [Option<(&mut [u32], &mut [u32])>; 2]) -> [bool; 2];
 }
 
+/// Which primes a [`BucketFill`] fills the buckets for, and how many sets
+/// of buckets each sieve keeps for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillLayout {
+    /// The filler fills the buckets for the primes from `2^log_from` up,
+    /// from `I` to a slab's size; the siever walks those below slab by
+    /// slab.
+    pub log_from: u32,
+    /// With 2, the filler fills the next special-q's buckets while the
+    /// siever sieves this one's; with 1, the siever waits for each fill.
+    pub sets: usize,
+}
+
+impl FillLayout {
+    /// The layouts for `params`, fastest first, as on an M4 at 95 digits:
+    /// filling from `I` made sieving 1.4 to 1.5 times as fast as from a
+    /// slab's size, and a second set about 1.1 times, though nothing at
+    /// RSA-150, where the GPU keeps up anyway.
+    pub fn choices(params: &Params) -> [Self; 4] {
+        let (log_i, slab) = (params.log_i, slab_bits(params.log_i));
+        [(log_i, 2), (log_i, 1), (slab, 2), (slab, 1)]
+            .map(|(log_from, sets)| Self { log_from, sets })
+    }
+
+    /// The bytes of buckets one sieve keeps with this layout, for `fb`
+    /// with `params`.
+    pub fn bytes(self, fb: &FactorBase, params: &Params) -> usize {
+        let (log_i, log_j) = (params.log_i, params.log_i - 1);
+        let words: usize = [&fb.rational, &fb.algebraic]
+            .iter()
+            .map(|primes| {
+                let from = bucketed_from(primes, self.log_from);
+                if from == primes.len() {
+                    0
+                } else {
+                    fill_words(&primes[from..], log_i, log_j) + FILL_ALIGN / 4
+                }
+            })
+            .sum();
+        self.sets * words * 4
+    }
+
+    /// `log_from` within `I` and a slab's size, and `sets` 1 or 2.
+    fn clamped(self, log_i: u32) -> Self {
+        Self {
+            log_from: self.log_from.clamp(log_i, slab_bits(log_i)),
+            sets: self.sets.clamp(1, 2),
+        }
+    }
+}
+
+/// The words of a [`Flat`] slot for the hits of `primes` in a region
+/// `2^log_i` wide and `2^log_j` high, a multiple of [`FILL_ALIGN`]'s.
+fn fill_words(primes: &[Prime], log_i: u32, log_j: u32) -> usize {
+    // Each prime hits each row at most once, and the region about
+    // `2^(log_i + log_j)/p` times.
+    let rows = 1u64 << log_j;
+    let hits: u64 = primes
+        .iter()
+        .map(|q| ((1u64 << (log_i + log_j)) / u64::from(q.p) + 2).min(rows))
+        .sum();
+    let words = FILL_ALIGN / 4;
+    (hits as usize).div_ceil(words) * words
+}
+
 /// `log₂` of the positions sieved at a time, for a region `2^log_i` wide.
 fn slab_bits(log_i: u32) -> u32 {
     SLAB_BITS.min(log_i + log_i - 1).max(log_i)
 }
 
 /// The rational and algebraic sides' [`BucketPlan`]s for `fb` with
-/// `params`, the same for every special-q.
-pub fn bucket_plans(fb: &FactorBase, params: &Params) -> [BucketPlan; 2] {
+/// `params` and `layout`, the same for every special-q.
+pub fn bucket_plans(fb: &FactorBase, params: &Params, layout: FillLayout) -> [BucketPlan; 2] {
     let log_i = params.log_i;
     let bits = slab_bits(log_i);
+    let layout = layout.clamped(log_i);
     [&fb.rational, &fb.algebraic].map(|primes| {
-        let from = bucketed_from(primes, log_i);
+        let from = bucketed_from(primes, layout.log_from);
         let slices = fixed_slices(primes, from);
         let mut tag = Vec::with_capacity(primes.len() - from);
         let mut groups = Vec::new();
@@ -197,14 +263,14 @@ pub fn bucket_plans(fb: &FactorBase, params: &Params) -> [BucketPlan; 2] {
     })
 }
 
-/// Where the primes from `I = 2^log_i` up start in `primes`: those a
+/// Where the primes from `2^log_from` up start in `primes`: those a
 /// [`BucketFill`] fills the buckets for. The siever itself walks those
 /// below a slab slab by slab, which costs about four times as much a hit
 /// as taking them from a bucket, as each hits a slab only a few times; on
-/// an M4's GPU, filling them too made sieving 1.4 to 1.5 times as fast at
-/// 95 to 120 digits, for twice the buckets' memory.
-fn bucketed_from(primes: &[Prime], log_i: u32) -> usize {
-    primes.partition_point(|q| q.p < 1 << log_i)
+/// an M4's GPU, filling them from `I` made sieving 1.4 to 1.5 times as
+/// fast at 95 to 150 digits as from a slab, for twice the buckets' memory.
+fn bucketed_from(primes: &[Prime], log_from: u32) -> usize {
+    primes.partition_point(|q| q.p < 1 << log_from)
 }
 
 /// The primes from `from`, in runs of fewer than `2^HINT_BITS` with one
@@ -231,8 +297,9 @@ struct Flat {
     from: usize,
     /// Their slices, the same for every special-q.
     slices: Vec<(u32, u8)>,
-    /// Two sets of buckets: one sieved while the filler fills the other.
-    slots: [Slot; 2],
+    /// One set of buckets, or two: one sieved while the filler fills the
+    /// other.
+    slots: Vec<Slot>,
     /// The set the current special-q's buckets are in, if they are.
     used: Option<usize>,
 }
@@ -443,30 +510,22 @@ impl Side {
         }
     }
 
-    /// Takes the buckets from a [`BucketFill`] from now on, for a region
-    /// `2^log_i` wide and `2^log_j` high.
-    fn flatten(&mut self, log_i: u32, log_j: u32) {
-        let from = bucketed_from(&self.primes, log_i);
+    /// Takes the buckets from a [`BucketFill`] from now on, laid out as
+    /// `layout` says, for a region `2^log_i` wide and `2^log_j` high.
+    fn flatten(&mut self, log_i: u32, log_j: u32, layout: FillLayout) {
+        let from = bucketed_from(&self.primes, layout.log_from);
         if from == self.primes.len() {
             self.flat = None;
             return;
         }
-        // Each prime hits each row at most once, and the region about
-        // `2^(log_i + log_j)/p` times.
-        let rows = 1u64 << log_j;
-        let hits: u64 = self.primes[from..]
-            .iter()
-            .map(|q| ((1u64 << (log_i + log_j)) / u64::from(q.p) + 2).min(rows))
-            .sum();
-        let words = FILL_ALIGN / 4;
-        let len = (hits as usize).div_ceil(words) * words;
+        let len = fill_words(&self.primes[from..], log_i, log_j);
         let bits = self.block.len().trailing_zeros();
         let slabs = (1usize << (log_i + log_j) >> bits).max(1);
         let slices = fixed_slices(&self.primes, from);
         let slot = || Slot::new(len, slabs, slices.len());
         self.flat = Some(Flat {
             from,
-            slots: [slot(), slot()],
+            slots: (0..layout.sets).map(|_| slot()).collect(),
             slices,
             used: None,
         });
@@ -819,6 +878,9 @@ pub struct Sieve {
     /// slots `slot`, if it is.
     pending: Option<(u64, u64)>,
     slot: usize,
+    /// The slots each side has: with 2, the filler fills the next
+    /// special-q's while this one's are sieved.
+    sets: usize,
 }
 
 impl Drop for Sieve {
@@ -869,20 +931,23 @@ impl Sieve {
             filler: None,
             pending: None,
             slot: 0,
+            sets: 1,
         }
     }
 
-    /// Has `filler` fill the buckets from now on, as the [`bucket_plans`]
-    /// of this sieve's factor base and parameters describe. The relations
-    /// are the same.
-    pub fn set_filler(&mut self, filler: alloc::boxed::Box<dyn BucketFill>) {
+    /// Has `filler` fill the buckets from now on, laid out as `layout`
+    /// says, as the [`bucket_plans`] of this sieve's factor base,
+    /// parameters and `layout` describe. The relations are the same.
+    pub fn set_filler(&mut self, filler: alloc::boxed::Box<dyn BucketFill>, layout: FillLayout) {
         if self.pending.take().is_some() {
             self.finish();
         }
         let (log_i, log_j) = (self.log_i, self.log_j);
-        self.rational.flatten(log_i, log_j);
-        self.algebraic.flatten(log_i, log_j);
+        let layout = layout.clamped(log_i);
+        self.rational.flatten(log_i, log_j, layout);
+        self.algebraic.flatten(log_i, log_j, layout);
         self.filler = Some(filler);
+        (self.slot, self.sets) = (0, layout.sets);
     }
 
     /// `log₂` of the width and height of the region sieved per special-q.
@@ -975,8 +1040,9 @@ impl Sieve {
     }
 
     /// [`special_q`](Self::special_q), and if the buckets are filled by a
-    /// [`BucketFill`], has it start on those of `next`, the special-q to
-    /// come, while this one is sieved. The relations are the same.
+    /// [`BucketFill`] with two sets of them, has it start on those of
+    /// `next`, the special-q to come, while this one is sieved. The
+    /// relations are the same.
     pub fn special_q_then(&mut self, q: u64, r: u64, next: Option<(u64, u64)>) -> Vec<Relation> {
         let (log_i, log_j) = (self.log_i, self.log_j);
         let width = 1usize << log_i;
@@ -999,8 +1065,8 @@ impl Sieve {
             };
             let k = self.slot;
             slots = filled.map(|f| f.then_some(k));
-            self.slot = 1 - k;
-            if let Some((q, r)) = next
+            self.slot = (k + 1) % self.sets;
+            if let Some((q, r)) = next.filter(|_| self.sets > 1)
                 && self.begin(q, r)
             {
                 self.pending = Some((q, r));

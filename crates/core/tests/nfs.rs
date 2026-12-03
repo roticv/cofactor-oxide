@@ -1,7 +1,7 @@
 use cofox_core::Uint;
 use cofox_core::nfs::{
-    BucketFill, BucketPlan, CHARACTER_PRIMES, FactorBase, GROUP, Gnfs, Params, Poly, Relation,
-    Sieve, alpha, bucket_plans, degree, modp, parse_poly, special_qs,
+    BucketFill, BucketPlan, CHARACTER_PRIMES, FactorBase, FillLayout, GROUP, Gnfs, Params, Poly,
+    Relation, Sieve, alpha, bucket_plans, degree, modp, parse_poly, special_qs,
 };
 use cofox_core::prime::is_prime;
 use cofox_core::primes::Primes;
@@ -1105,15 +1105,20 @@ fn bucket_fill_matches_sieve() {
         1 => qs.get(k + 1).copied(),
         _ => qs.last().copied(),
     };
-    for (reverse, fail, ahead) in [
-        (false, false, 0),
-        (true, false, 0),
-        (false, true, 0),
-        (true, false, 1),
-        (false, true, 1),
-        (false, false, 2),
+    let layouts = FillLayout::choices(&params);
+    for (reverse, fail, ahead, layout) in [
+        (false, false, 0, layouts[0]),
+        (true, false, 0, layouts[0]),
+        (false, true, 0, layouts[0]),
+        (true, false, 1, layouts[0]),
+        (false, true, 1, layouts[0]),
+        (false, false, 2, layouts[0]),
+        (false, false, 1, layouts[1]),
+        (true, false, 2, layouts[1]),
+        (false, false, 1, layouts[2]),
+        (false, false, 1, layouts[3]),
     ] {
-        let plans = bucket_plans(&fb, &params);
+        let plans = bucket_plans(&fb, &params, layout);
         assert_eq!(plans[0].slabs(), 4);
         assert!(plans.iter().all(|p| p.p.len() > 10_000));
         let fills = std::sync::Arc::default();
@@ -1125,25 +1130,23 @@ fn bucket_fill_matches_sieve() {
             fills: std::sync::Arc::clone(&fills),
             begun: None,
         };
-        sieve.set_filler(Box::new(filler));
+        sieve.set_filler(Box::new(filler), layout);
         let got: Vec<Vec<Relation>> = qs
             .iter()
             .enumerate()
             .map(|(k, &(q, r))| sieve.special_q_then(q, r, next(k, ahead)))
             .collect();
-        assert_eq!(got, want, "reverse {reverse} fail {fail} ahead {ahead}");
+        let case = format!("reverse {reverse} fail {fail} ahead {ahead} {layout:?}");
+        assert_eq!(got, want, "{case}");
         let filled = fills.load(std::sync::atomic::Ordering::Relaxed);
         // Looking ahead to the last special-q fills it again each time but
-        // the last, besides each in turn.
-        let each = match (fail, ahead) {
-            (true, _) => 0,
-            (false, 2) => 2 * qs.len() - 1,
+        // the last, besides each in turn; with one set, there's no looking
+        // ahead.
+        let each = match (fail, ahead, layout.sets) {
+            (true, _, _) => 0,
+            (false, 2, 2) => 2 * qs.len() - 1,
             _ => qs.len(),
         };
-        assert_eq!(
-            filled,
-            2 * each,
-            "reverse {reverse} fail {fail} ahead {ahead}"
-        );
+        assert_eq!(filled, 2 * each, "{case}");
     }
 }

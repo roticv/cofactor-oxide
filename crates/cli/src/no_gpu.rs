@@ -6,6 +6,11 @@ use cofox_core::nfs::{BucketFill, BucketPlan};
 
 pub enum Gpu {}
 
+/// Unused: there's no GPU to budget for.
+pub fn memory() -> u64 {
+    0
+}
+
 impl Gpu {
     pub fn new(_: &[BucketPlan; 2]) -> Option<Arc<Self>> {
         None

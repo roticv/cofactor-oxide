@@ -364,7 +364,7 @@ fn sieve(gnfs: &Gnfs<16>, qs: &[(u64, u64)], threads: usize, floor: u64) -> (f64
     let next = AtomicUsize::new(0);
     let barrier = Barrier::new(threads + 1);
     let found: Mutex<Vec<Relation>> = Mutex::new(Vec::new());
-    let gpu = crate::gpu_for(gnfs);
+    let (gpu, _) = crate::gpu_for(gnfs, threads);
     let gpu = gpu.as_ref();
     let seconds = thread::scope(|scope| {
         for _ in 0..threads {

@@ -173,7 +173,9 @@ GPU walks GNFS's factor-base primes from `I` up into the sieve's buckets,
 which finds the same relations 1.7 to 2.4 times as fast (80 digits to
 RSA-120); `--no-gpu` leaves it
 all to the CPU, as it is without a GPU, on other systems and in the
-browser. A factor in parentheses is composite,
+browser. Those buckets take up to a quarter of the RAM, or
+`--gpu-memory GB`; past that the GPU fills fewer of them at once, or
+only the largest primes', or none. A factor in parentheses is composite,
 but the algorithms that ran couldn't split it. While ECM or the sieve runs,
 a status line on stderr shows how far it has got, and GNFS prints a line
 with the time at each stage.

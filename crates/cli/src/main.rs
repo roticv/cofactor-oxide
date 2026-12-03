@@ -22,7 +22,8 @@ static ALLOCATOR: memory::Allocator = memory::Allocator;
 
 use cofox_core::arith::ParseUintError;
 use cofox_core::nfs::{
-    Gnfs, Params, Poly, Sieve, Spill, parse_poly, parse_relation, poly_text, relation_line,
+    FillLayout, Gnfs, Params, Poly, Sieve, Spill, parse_poly, parse_relation, poly_text,
+    relation_line,
 };
 use cofox_core::parallel::Parallel;
 use cofox_core::qs::{Checkpoint, QsJob, Start};
@@ -31,7 +32,7 @@ use rows::{Collection, RowFile};
 
 const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs | --no-gnfs]
              [--poly FILE] [--save-relations FILE] [--load-relations FILE]...
-             [--special-q START:END] [--tune] [--no-gpu] <n>...
+             [--special-q START:END] [--tune] [--no-gpu] [--gpu-memory GB] <n>...
 
   --ecm DIGITS  run ECM up to the level for primes of this many digits
                 (15 to 40, default 25); each level takes about four times
@@ -77,7 +78,14 @@ const USAGE: &str = "usage: cofox [--ecm DIGITS] [--threads N] [--no-qs] [--gnfs
   --no-gpu      for GNFS, sieve on the CPU alone; on macOS, the GPU
                 otherwise walks the factor base's primes from I up for the
                 sieve, from about 80 digits, which finds the same relations
-                1.7 to 2.4 times as fast";
+                1.7 to 2.4 times as fast
+  --gpu-memory GB
+                the most memory the GPU's buckets take, all threads'
+                together (default: a quarter of the RAM): past it they
+                take only the primes from a slab's size up, and with less
+                still the CPU walks them all; at RSA-150 the fastest
+                layout takes 14 GB with ten threads, and one half as big
+                is as fast";
 
 /// The widest numbers the command line takes.
 type Wide = Uint<16>;
@@ -103,28 +111,73 @@ const REDRAW: Duration = Duration::from_millis(100);
 /// `--no-gpu`.
 static NO_GPU: AtomicBool = AtomicBool::new(false);
 
+/// `--gpu-memory`, in bytes, or 0 for a quarter of the RAM.
+static GPU_MEMORY: AtomicU64 = AtomicU64::new(0);
+
 /// Ideals walked into the buckets, of both sides, from which the GPU
 /// walks them: with fewer, its fixed costs a special-q outweigh it.
 const GPU_MIN_IDEALS: usize = 1 << 18;
 
-/// The GPU, to fill the buckets of `gnfs`'s sieves, unless `--no-gpu`,
-/// there's none, or the factor base is too small for it to pay.
-fn gpu_for(gnfs: &Gnfs<16>) -> Option<Arc<gpu::Gpu>> {
+/// The GPU and the layout of the buckets it fills.
+type GpuFill = (Arc<gpu::Gpu>, FillLayout);
+
+/// The GPU and the fastest layout whose buckets fit in `--gpu-memory`
+/// with `threads` sieves, to fill the buckets of `gnfs`'s sieves, unless
+/// `--no-gpu`, there's none, the factor base is too small for it to pay,
+/// or no layout fits; and what was chosen, to show, if the GPU was
+/// worth it.
+fn gpu_for(gnfs: &Gnfs<16>, threads: usize) -> (Option<GpuFill>, Option<String>) {
     if NO_GPU.load(Ordering::Relaxed) {
-        return None;
+        return (None, None);
     }
-    let plans = gnfs.bucket_plans();
-    if plans.iter().map(|p| p.p.len()).sum::<usize>() < GPU_MIN_IDEALS {
-        return None;
+    let layouts = gnfs.fill_layouts();
+    if gnfs
+        .bucket_plans(layouts[0].0)
+        .iter()
+        .map(|p| p.p.len())
+        .sum::<usize>()
+        < GPU_MIN_IDEALS
+    {
+        return (None, None);
     }
-    gpu::Gpu::new(&plans)
+    let budget = match GPU_MEMORY.load(Ordering::Relaxed) {
+        0 => gpu::memory() / 4,
+        b => b,
+    };
+    let gb = |bytes: usize| bytes as f64 / 1e9;
+    let Some(&(layout, bytes)) = layouts.iter().find(|(_, b)| b * threads <= budget as usize)
+    else {
+        let least = layouts.iter().map(|&(_, b)| b).min().unwrap_or(0) * threads;
+        let why = format!(
+            "GNFS: the GPU's buckets would take {:.1} GB, past the {:.1} GB allowed: \
+             sieving on the CPU",
+            gb(least),
+            gb(budget as usize)
+        );
+        return (None, Some(why));
+    };
+    let Some(gpu) = gpu::Gpu::new(&gnfs.bucket_plans(layout)) else {
+        return (None, None);
+    };
+    let what = format!(
+        "GNFS: the GPU ({}) walks the primes from 2^{} up{}, into {:.1} GB of buckets",
+        gpu.name(),
+        layout.log_from,
+        if layout.sets > 1 {
+            " a special-q ahead"
+        } else {
+            ""
+        },
+        gb(bytes * threads)
+    );
+    (Some((gpu, layout)), Some(what))
 }
 
 /// A sieve for `gnfs`, its buckets filled by `gpu` if there is one.
-fn sieve_with(gnfs: &Gnfs<16>, gpu: Option<&Arc<gpu::Gpu>>) -> Sieve {
+fn sieve_with(gnfs: &Gnfs<16>, gpu: Option<&GpuFill>) -> Sieve {
     let mut sieve = gnfs.sieve();
-    if let Some(gpu) = gpu {
-        sieve.set_filler(gpu.filler());
+    if let Some((gpu, layout)) = gpu {
+        sieve.set_filler(gpu.filler(), *layout);
     }
     sieve
 }
@@ -162,6 +215,15 @@ fn main() -> ExitCode {
             },
             "--no-qs" => qs = false,
             "--no-gpu" => NO_GPU.store(true, Ordering::Relaxed),
+            "--gpu-memory" => match args.next().and_then(|v| v.parse::<f64>().ok()) {
+                Some(gb) if gb > 0.0 && gb.is_finite() => {
+                    GPU_MEMORY.store((gb * 1e9) as u64, Ordering::Relaxed);
+                }
+                _ => {
+                    eprintln!("cofox: --gpu-memory needs a number of GB above 0\n\n{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--gnfs" => gnfs = Some(true),
             "--no-gnfs" => gnfs = Some(false),
             "--tune" => tune = true,
@@ -882,12 +944,9 @@ fn gnfs_sieve(
         }
     };
     let until_ready = matches!(range, Range::UntilReady);
-    let gpu = gpu_for(gnfs);
-    if let Some(gpu) = &gpu {
-        status.stage(&format!(
-            "GNFS: the GPU ({}) walks the large primes",
-            gpu.name()
-        ));
+    let (gpu, what) = gpu_for(gnfs, threads);
+    if let Some(what) = what {
+        status.stage(&what);
     }
     let gpu = gpu.as_ref();
     let (send, receive) = mpsc::channel();
