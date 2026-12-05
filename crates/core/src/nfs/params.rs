@@ -57,7 +57,8 @@
 /// 2^14 then tied, but with factor bases of 67.5 million it came to about
 /// 32 hours against 42 with 2^13; 45 and 101 million were slower, and
 /// starting special-q anywhere from 5.5 to 10 million was the same. Its
-/// sieving peaked at 6.4 GB. The rows past 496 bits are guesses.
+/// sieving peaked at 6.4 GB. A real run with the GPU passed its check at
+/// `0.68·(…)`, sieving 22.6 hours. The rows past 496 bits are guesses.
 ///
 /// The algebraic side's candidates are allowed 8 more bits from 430 bits,
 /// for values with more than their share of the primes below 30, which

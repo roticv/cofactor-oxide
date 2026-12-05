@@ -482,16 +482,16 @@ were chosen with 0.66.
 Real runs with these rows, on an M4 MacBook Air with 10 threads (4
 performance and 6 efficiency cores):
 
-| | RSA-120 | RSA-140 |
-|---|---|---|
-| Total | 2 h 03 min, with 3 min of polynomial search | 59.5 h, with the polynomial from the tuning (its search took 62 min while sharing the cores) |
-| Sieving | 1 h 51 min, special-q 4M to 8.5M | 54.7 h, special-q 30.6M to 75.7M |
-| Relations | 12.19M distinct of 13.48M | 39.2M distinct of 46.1M |
-| Relations needed | 0.56 of the large primes | 0.65: 36.0M, found by replaying the saved relations |
-| Filtering and matrix | 6.8 min | 4.7 h |
-| Square roots | 15 s a dependency; the first 8 failed, by chance | 90 s a dependency; the second split |
-| CPU time | 18.3 core-hours | 538 core-hours |
-| Peak resident memory | 8.0 GB (5.8 GB after 8b4c806) | 14.8 GB |
+| | RSA-120 | RSA-140 | RSA-150 (aee9813, with the GPU) |
+|---|---|---|---|
+| Total | 2 h 03 min, with 3 min of polynomial search | 59.5 h, with the polynomial from the tuning (its search took 62 min while sharing the cores) | 33.1 h, with a polynomial chosen beforehand (about 26 min of search) |
+| Sieving | 1 h 51 min, special-q 4M to 8.5M | 54.7 h, special-q 30.6M to 75.7M | 22.6 h, special-q 10M to 19.2M |
+| Relations | 12.19M distinct of 13.48M | 39.2M distinct of 46.1M | 56.3M distinct of 64.5M |
+| Relations needed | 0.56 of the large primes | 0.65: 36.0M, found by replaying the saved relations | at most 0.68, where the check passed, against the row's 0.55 |
+| Filtering and matrix | 6.8 min | 4.7 h | 10.5 h: 6.96M columns, 0.69 s a step of block Lanczos |
+| Square roots | 15 s a dependency; the first 8 failed, by chance | 90 s a dependency; the second split | 140 s; the first split |
+| CPU time | 18.3 core-hours | 538 core-hours | 293 core-hours |
+| Peak resident memory | 8.0 GB (5.8 GB after 8b4c806) | 14.8 GB | 11.2 GB; 8.1–8.7 GB sieving, 6.3 GB in block Lanczos |
 
 RSA-140 took twice the model's 30 hours: it needed 16% more relations
 than the RSA-120 ratio predicted, its 10 threads sieved at about half
@@ -500,7 +500,13 @@ than minutes. A profile of the running sieve put 40% of the time in
 each special-q's prime setup and bucket fill, 37% in sieving and 23% in
 resieving, with cofactorization about 1%.
 
-It also sieved 9% more relations than it needed. The readiness check
+RSA-150 took 22.6 hours to sieve against 14 to 18 forecast from
+slices: it needed about a quarter more relations than the row's model,
+as RSA-140 had, and the fanless Air ran about 30% slower under hours of
+load than in 90-second slices. Its matrix, 6.96M columns, took a third
+of the run.
+
+RSA-140 also sieved 9% more relations than it needed. The readiness check
 ran after every 10% more relations, and missed the point at 35.6M to
 pass at 39.2M. Replaying the saved relations showed the surplus of rows
 over columns after pruning climbing steadily once any rows survive,
@@ -672,5 +678,12 @@ whichever parts run on slow ones that step hold up the others.
   sieving, and 4 threads may do as well as 10.
 - **Batch cofactorization with three large primes** past 130 digits, if
   three large primes start to pay there.
+- **Block Lanczos past a few million columns:** at RSA-150 the two
+  sparse products were 86% of each step, the vector work 8%. A block
+  vector there is 111 MB, so a 2048 × 2048 block holds about 40 entries
+  and nearly every one reads its word from a different cache line in
+  memory. 256 vectors at a time would halve the steps for the same
+  lines read; blocks taller or wider on the side that is read might
+  reuse lines.
 - **Further square-root work:** less padding to powers of 2, and keeping
   idle threads busy where a step has fewer jobs than threads.
